@@ -1840,12 +1840,10 @@ def _is_connection_error(exc: Exception) -> bool:
     distinct from API errors (4xx/5xx) which indicate the provider IS
     reachable but returned an error.
     """
-    try:
-        from openai import APIConnectionError, APITimeoutError
-        if isinstance(exc, (APIConnectionError, APITimeoutError)):
-            return True
-    except ImportError:
-        pass
+    from openai import APIConnectionError, APITimeoutError
+
+    if isinstance(exc, (APIConnectionError, APITimeoutError)):
+        return True
     # urllib3 / httpx / httpcore connection errors
     err_type = type(exc).__name__
     if any(kw in err_type for kw in ("Connection", "Timeout", "DNS", "SSL")):
@@ -1855,16 +1853,6 @@ def _is_connection_error(exc: Exception) -> bool:
         "connection refused", "name or service not known",
         "no route to host", "network is unreachable",
         "timed out", "connection reset",
-        # httpcore / httpx streaming premature-close errors.  These surface
-        # when a proxy or provider drops the connection mid-stream and are
-        # transient by nature — the request should be retried or rerouted.
-        # See issue #18458.
-        "incomplete chunked read",
-        "peer closed connection",
-        "response ended prematurely",
-        "unexpected eof",
-        "remoteprotocolerror",
-        "localprotocolerror",
     )):
         return True
     return False
@@ -2999,6 +2987,7 @@ def get_async_text_auxiliary_client(task: str = "", *, main_runtime: Optional[Di
 
 
 _VISION_AUTO_PROVIDER_ORDER = (
+    "minimax-cn",
     "openrouter",
     "nous",
 )
@@ -3587,6 +3576,7 @@ def _resolve_task_provider_model(
         cfg_base_url = str(task_config.get("base_url", "")).strip() or None
         cfg_api_key = str(task_config.get("api_key", "")).strip() or None
         cfg_api_mode = str(task_config.get("api_mode", "")).strip() or None
+        cfg_key_env = str(task_config.get("key_env", "")).strip() or None
 
     resolved_model = model or cfg_model
     resolved_api_mode = cfg_api_mode
@@ -3605,7 +3595,26 @@ def _resolve_task_provider_model(
             # base_url set without api_key but with a known provider — use
             # the provider so it can resolve credentials from env vars
             # (e.g. OPENROUTER_API_KEY) instead of locking into "custom".
-            return cfg_provider, resolved_model, cfg_base_url, None, resolved_api_mode
+            # Also try key_env from the auxiliary task config, reading from
+            # .env file since the Gateway may not have OS-level env vars set.
+            api_key_for_return = cfg_api_key
+            if not api_key_for_return and cfg_key_env:
+                try:
+                    from hermes_constants import get_hermes_home
+                    env_path = get_hermes_home() / ".env"
+                    if env_path.exists():
+                        with open(env_path) as _ef:
+                            for _line in _ef:
+                                _line = _line.strip()
+                                if _line.startswith("#") or "=" not in _line:
+                                    continue
+                                _k, _v = _line.split("=", 1)
+                                if _k == cfg_key_env:
+                                    api_key_for_return = _v
+                                    break
+                except Exception:
+                    pass
+            return cfg_provider, resolved_model, cfg_base_url, api_key_for_return, resolved_api_mode
         if cfg_provider and cfg_provider != "auto":
             return cfg_provider, resolved_model, None, None, resolved_api_mode
 

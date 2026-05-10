@@ -4174,13 +4174,56 @@ class FeishuAdapter(BasePlatformAdapter):
     # Outbound payload construction and send pipeline
     # =========================================================================
 
+    @staticmethod
+    def _wrap_tables_in_code_blocks(content: str) -> str:
+        """Wrap detected markdown table blocks in code fences.
+
+        Feishu card markdown elements support code blocks (monospace) but not
+        table syntax.  Wrapping table blocks in ``` fences preserves alignment
+        while keeping non-table content rendered as normal markdown.
+        """
+        lines = content.split("\n")
+        result: list[str] = []
+        in_table = False
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            # Detect table start: line with |...| followed by separator |-...-|
+            if (
+                re.match(r"^\|.*\|$", line)
+                and i + 1 < len(lines)
+                and re.match(r"^\|[-|:\s]+\|$", lines[i + 1])
+            ):
+                if not in_table:
+                    result.append("```")
+                    in_table = True
+                result.append(line)
+            elif in_table:
+                if re.match(r"^\|.*\|$", line):
+                    result.append(line)
+                else:
+                    result.append("```")
+                    in_table = False
+                    result.append(line)
+            else:
+                result.append(line)
+            i += 1
+        if in_table:
+            result.append("```")
+        return "\n".join(result)
+
     def _build_outbound_payload(self, content: str) -> tuple[str, str]:
-        # Feishu post-type 'md' elements do not render markdown tables; sending
-        # table content as post causes the message to appear blank on the client.
-        # Force plain text for anything that looks like a markdown table.
+        # Feishu post-type 'md' elements do not render markdown tables.
+        # Send table content as an interactive card: code-fence the table
+        # parts so they render monospace while non-table parts enjoy
+        # full card markdown (bold, lists, links, etc.).
         if _MARKDOWN_TABLE_RE.search(content):
-            text_payload = {"text": content}
-            return "text", json.dumps(text_payload, ensure_ascii=False)
+            wrapped = self._wrap_tables_in_code_blocks(content)
+            card = {
+                "config": {"wide_screen_mode": True},
+                "elements": [{"tag": "markdown", "content": wrapped}],
+            }
+            return "interactive", json.dumps(card, ensure_ascii=False)
         if _MARKDOWN_HINT_RE.search(content):
             return "post", _build_markdown_post_payload(content)
         text_payload = {"text": content}
