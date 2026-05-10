@@ -36,8 +36,8 @@ def _test_build_outbound_payload(content: str) -> tuple:
                 i += 1
             try:
                 table_block = "\n".join(table_lines)
-                table_elements = FeishuAdapter._parse_table_as_column_sets(table_block)
-                elements.extend(table_elements)
+                table_component = FeishuAdapter._parse_markdown_table(table_block)
+                elements.append(table_component)
             except ValueError:
                 for tl in table_lines:
                     elements.append({"tag": "markdown", "content": tl})
@@ -145,9 +145,9 @@ def run_tests():
                 parsed = json.loads(payload)
                 tags = [e.get("tag") for e in parsed.get("elements", [])]
                 print(f"  Element tags: {tags}")
-                # Check if column_set is present
-                has_column_set = any(e.get("tag") == "column_set" for e in parsed.get("elements", []))
-                print(f"  Has column_set: {has_column_set}")
+                # Check if table component is present
+                has_table = any(e.get("tag") == "table" for e in parsed.get("elements", []))
+                print(f"  Has native table component: {has_table}")
 
     print(f"\n{'=' * 72}")
     print(f"Results: {passed} passed, {failed} failed out of {len(TEST_CASES)}")
