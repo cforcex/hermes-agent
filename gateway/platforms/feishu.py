@@ -4176,42 +4176,69 @@ class FeishuAdapter(BasePlatformAdapter):
     # =========================================================================
 
     @staticmethod
-    def _parse_markdown_table(table_block: str) -> dict:
-        """Parse a markdown table block into a Feishu card JSON 2.0 table component.
+    def _parse_table_as_column_sets(table_block: str) -> list[dict]:
+        """Parse a markdown table block into Feishu card column_set elements.
+
+        The native Feishu card 'table' component (JSON 2.0) is not supported
+        by all card engine versions. As a compatible alternative, we render
+        tables using column_set + hr elements which produce a visual table.
 
         Input format:
           | 型号 | 价格 |
           |---|---|
           | NM917 | ¥1,200 |
-
-        Returns a dict with tag='table', columns, and rows suitable for embedding
-        in an interactive card's elements array. Uses the legacy rows-as-dict format
-        where each row maps column names to cell content arrays.
         """
         lines = [l.strip() for l in table_block.strip().split("\n") if l.strip()]
         if len(lines) < 2:
             raise ValueError("Table must have header + separator row")
 
         header_cells = [c.strip() for c in lines[0].strip("|").split("|")]
+        num_cols = len(header_cells)
 
-        # Try values-array format first (JSON 2.0), fall back to dict format (JSON 1.0)
-        data_rows = []
+        # Equal weight per column
+        elements: list[dict] = []
+
+        # Header row with grey background
+        header_cols = []
+        for h in header_cells:
+            header_cols.append({
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "vertical_align": "top",
+                "elements": [{"tag": "markdown", "content": f"**{h}**"}],
+            })
+        elements.append({
+            "tag": "column_set",
+            "flex_mode": "none",
+            "background_style": "grey",
+            "columns": header_cols,
+        })
+
+        # Separator
+        elements.append({"tag": "hr"})
+
+        # Data rows
         for raw_line in lines[2:]:
             cells = [c.strip() for c in raw_line.strip("|").split("|")]
-            row_values = []
+            row_cols = []
             for i, cell in enumerate(cells):
-                if i < len(header_cells):
-                    row_values.append({"tag": "plain_text", "content": cell})
-            data_rows.append({"values": row_values})
+                if i < num_cols and cell:
+                    row_cols.append({
+                        "tag": "column",
+                        "width": "weighted",
+                        "weight": 1,
+                        "vertical_align": "top",
+                        "elements": [{"tag": "markdown", "content": cell}],
+                    })
+            if row_cols:
+                elements.append({
+                    "tag": "column_set",
+                    "flex_mode": "none",
+                    "columns": row_cols,
+                })
 
-        return {
-            "tag": "table",
-            "page": True,
-            "page_size": 20,
-            "column_count": len(header_cells),
-            "columns": [{"tag": "column", "name": h} for h in header_cells],
-            "rows": data_rows,
-        }
+        return elements
 
     @staticmethod
     def _is_table_start(lines: list[str], i: int) -> bool:
@@ -4226,9 +4253,9 @@ class FeishuAdapter(BasePlatformAdapter):
     def _build_outbound_payload(self, content: str) -> tuple[str, str]:
         """Build the Feishu outbound message payload.
 
-        Detects markdown tables and converts them to native Feishu card JSON 2.0
-        table components for rich rendering. Non-table content uses markdown elements.
-        Plain text with no formatting is sent as a simple text message.
+        Detects markdown tables and converts them to column_set elements for
+        visual table rendering in an interactive card. Non-table content uses
+        markdown elements. Plain text with no formatting is sent as simple text.
         """
         if not (_MARKDOWN_HINT_RE.search(content) or _MARKDOWN_TABLE_START_RE.search(content)):
             text_payload = {"text": content}
@@ -4246,8 +4273,8 @@ class FeishuAdapter(BasePlatformAdapter):
                     i += 1
                 try:
                     table_block = "\n".join(table_lines)
-                    table_component = self._parse_markdown_table(table_block)
-                    elements.append(table_component)
+                    table_elements = self._parse_table_as_column_sets(table_block)
+                    elements.extend(table_elements)
                 except ValueError:
                     # Fallback: treat as plain text
                     for tl in table_lines:
