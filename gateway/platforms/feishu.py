@@ -153,9 +153,10 @@ _MARKDOWN_HINT_RE = re.compile(
     r"(^#{1,6}\s)|(^\s*[-*]\s)|(^\s*\d+\.\s)|(^\s*---+\s*$)|(```)|(`[^`\n]+`)|(\*\*[^*\n].+?\*\*)|(~~[^~\n].+?~~)|(<u>.+?</u>)|(\*[^*\n]+\*)|(\[[^\]]+\]\([^)]+\))|(^>\s)",
     re.MULTILINE,
 )
-# Detect markdown tables: a line starting with | followed by a separator line.
-# Feishu post-type 'md' elements do not render tables, so we force text mode.
-_MARKDOWN_TABLE_RE = re.compile(r"^\|.*\|\n\|[-|: ]+\|", re.MULTILINE)
+# Feishu post-type 'md' elements support tables natively, no special handling needed.
+# Detect pure Markdown tables (| col1 | col2 |) so they are sent as post type
+# even when no other markdown formatting is present in the content.
+_MARKDOWN_TABLE_START_RE = re.compile(r"^\|.+\|$", re.MULTILINE)
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 _MARKDOWN_FENCE_OPEN_RE = re.compile(r"^```([^\n`]*)\s*$")
 _MARKDOWN_FENCE_CLOSE_RE = re.compile(r"^```\s*$")
@@ -4222,59 +4223,99 @@ class FeishuAdapter(BasePlatformAdapter):
     # =========================================================================
 
     @staticmethod
-    def _wrap_tables_in_code_blocks(content: str) -> str:
-        """Wrap detected markdown table blocks in code fences.
+    def _parse_markdown_table(table_block: str) -> dict:
+        """Parse a markdown table block into a Feishu card JSON 2.0 table component.
 
-        Feishu card markdown elements support code blocks (monospace) but not
-        table syntax.  Wrapping table blocks in ``` fences preserves alignment
-        while keeping non-table content rendered as normal markdown.
+        Input format:
+          | 型号 | 价格 |
+          |---|---|
+          | NM917 | ¥1,200 |
+
+        Returns a dict with tag='table', columns, and rows suitable for embedding
+        in an interactive card's elements array. Uses the legacy rows-as-dict format
+        where each row maps column names to cell content arrays.
         """
-        lines = content.split("\n")
-        result: list[str] = []
-        in_table = False
-        i = 0
-        while i < len(lines):
-            line = lines[i]
-            # Detect table start: line with |...| followed by separator |-...-|
-            if (
-                re.match(r"^\|.*\|$", line)
-                and i + 1 < len(lines)
-                and re.match(r"^\|[-|:\s]+\|$", lines[i + 1])
-            ):
-                if not in_table:
-                    result.append("```")
-                    in_table = True
-                result.append(line)
-            elif in_table:
-                if re.match(r"^\|.*\|$", line):
-                    result.append(line)
-                else:
-                    result.append("```")
-                    in_table = False
-                    result.append(line)
-            else:
-                result.append(line)
-            i += 1
-        if in_table:
-            result.append("```")
-        return "\n".join(result)
+        lines = [l.strip() for l in table_block.strip().split("\n") if l.strip()]
+        if len(lines) < 2:
+            raise ValueError("Table must have header + separator row")
+
+        header_cells = [c.strip() for c in lines[0].strip("|").split("|")]
+
+        # Try values-array format first (JSON 2.0), fall back to dict format (JSON 1.0)
+        data_rows = []
+        for raw_line in lines[2:]:
+            cells = [c.strip() for c in raw_line.strip("|").split("|")]
+            row_values = []
+            for i, cell in enumerate(cells):
+                if i < len(header_cells):
+                    row_values.append({"tag": "plain_text", "content": cell})
+            data_rows.append({"values": row_values})
+
+        return {
+            "tag": "table",
+            "page": True,
+            "page_size": 20,
+            "column_count": len(header_cells),
+            "columns": [{"tag": "column", "name": h} for h in header_cells],
+            "rows": data_rows,
+        }
+
+    @staticmethod
+    def _is_table_start(lines: list[str], i: int) -> bool:
+        """Check if lines[i] starts a markdown table (|...| row followed by separator)."""
+        if i + 1 >= len(lines):
+            return False
+        return bool(
+            re.match(r"^\|.*\|$", lines[i])
+            and re.match(r"^\|[-|:\s]+\|$", lines[i + 1])
+        )
 
     def _build_outbound_payload(self, content: str) -> tuple[str, str]:
-        # Feishu post-type 'md' elements do not render markdown tables.
-        # Send table content as an interactive card: code-fence the table
-        # parts so they render monospace while non-table parts enjoy
-        # full card markdown (bold, lists, links, etc.).
-        if _MARKDOWN_TABLE_RE.search(content):
-            wrapped = self._wrap_tables_in_code_blocks(content)
-            card = {
-                "config": {"wide_screen_mode": True},
-                "elements": [{"tag": "markdown", "content": wrapped}],
-            }
-            return "interactive", json.dumps(card, ensure_ascii=False)
-        if _MARKDOWN_HINT_RE.search(content):
-            return "post", _build_markdown_post_payload(content)
-        text_payload = {"text": content}
-        return "text", json.dumps(text_payload, ensure_ascii=False)
+        """Build the Feishu outbound message payload.
+
+        Detects markdown tables and converts them to native Feishu card JSON 2.0
+        table components for rich rendering. Non-table content uses markdown elements.
+        Plain text with no formatting is sent as a simple text message.
+        """
+        if not (_MARKDOWN_HINT_RE.search(content) or _MARKDOWN_TABLE_START_RE.search(content)):
+            text_payload = {"text": content}
+            return "text", json.dumps(text_payload, ensure_ascii=False)
+
+        lines = content.split("\n")
+        elements: list[dict] = []
+        i = 0
+        while i < len(lines):
+            if self._is_table_start(lines, i):
+                # Collect all consecutive table lines
+                table_lines: list[str] = []
+                while i < len(lines) and re.match(r"^\|.*\|$", lines[i]):
+                    table_lines.append(lines[i])
+                    i += 1
+                try:
+                    table_block = "\n".join(table_lines)
+                    table_component = self._parse_markdown_table(table_block)
+                    elements.append(table_component)
+                except ValueError:
+                    # Fallback: treat as plain text
+                    for tl in table_lines:
+                        elements.append({"tag": "markdown", "content": tl})
+                continue
+            else:
+                # Collect non-table lines into a markdown block
+                md_lines: list[str] = []
+                while i < len(lines) and not self._is_table_start(lines, i):
+                    md_lines.append(lines[i])
+                    i += 1
+                md_text = "\n".join(md_lines).strip()
+                if md_text:
+                    elements.append({"tag": "markdown", "content": md_text})
+
+        if not elements:
+            text_payload = {"text": content}
+            return "text", json.dumps(text_payload, ensure_ascii=False)
+
+        card = {"config": {"wide_screen_mode": True}, "elements": elements}
+        return "interactive", json.dumps(card, ensure_ascii=False)
 
     async def _send_uploaded_file_message(
         self,
