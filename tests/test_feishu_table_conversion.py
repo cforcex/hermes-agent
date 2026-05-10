@@ -15,8 +15,12 @@ from gateway.platforms.feishu import (
 # ---- Conversion logic (mirrors FeishuAdapter._parse_table_as_column_sets) ----
 
 
-def _parse_table_as_column_sets(table_block: str) -> list[dict]:
-    """Parse a markdown table block into Feishu card column_set elements.
+def _parse_markdown_table(table_block: str) -> dict:
+    """Parse a markdown table block into a Feishu card table component.
+
+    Uses the JSON 1.0 table schema where rows use column.name as keys:
+      columns: [{name: "model", display_name: "型号", data_type: "text"}, ...]
+      rows: [{model: "NM917", qty: "2"}, ...]
 
     Input looks like:
       | 型号 | 价格 | 备注 |
@@ -39,49 +43,33 @@ def _parse_table_as_column_sets(table_block: str) -> list[dict]:
         if not re.match(r"^[-|:\s]+$", sep.replace("|", "")):
             raise ValueError(f"Line 2 must be a separator row, got: {sep!r}")
 
-    elements: list[dict] = []
-
-    # Header row with grey background
-    header_cols = []
+    # Build columns with unique name keys
+    columns = []
     for h in header_cells:
-        header_cols.append({
-            "tag": "column",
-            "width": "weighted",
-            "weight": 1,
-            "vertical_align": "top",
-            "elements": [{"tag": "markdown", "content": f"**{h}**"}],
+        name_key = f"col_{len(columns)}"
+        columns.append({
+            "name": name_key,
+            "display_name": h,
+            "data_type": "text",
         })
-    elements.append({
-        "tag": "column_set",
-        "flex_mode": "none",
-        "background_style": "grey",
-        "columns": header_cols,
-    })
 
-    # Separator
-    elements.append({"tag": "hr"})
-
-    # Data rows
+    # Build rows as {name_key: cell_value}
+    data_rows = []
     for raw_line in lines[2:]:
         cells = [c.strip() for c in raw_line.strip("|").split("|")]
-        row_cols = []
+        row = {}
         for i, cell in enumerate(cells):
             if i < num_cols and cell:
-                row_cols.append({
-                    "tag": "column",
-                    "width": "weighted",
-                    "weight": 1,
-                    "vertical_align": "top",
-                    "elements": [{"tag": "markdown", "content": cell}],
-                })
-        if row_cols:
-            elements.append({
-                "tag": "column_set",
-                "flex_mode": "none",
-                "columns": row_cols,
-            })
+                row[columns[i]["name"]] = cell
+        if row:
+            data_rows.append(row)
 
-    return elements
+    return {
+        "tag": "table",
+        "page_size": 5,
+        "columns": columns,
+        "rows": data_rows,
+    }
 
 
 def _build_card_with_tables(content: str) -> dict:
@@ -109,8 +97,8 @@ def _build_card_with_tables(content: str) -> dict:
             # Parse into column_set elements
             try:
                 table_block = "\n".join(table_lines)
-                table_elements = _parse_table_as_column_sets(table_block)
-                segments.append(("table", table_elements))
+                table_component = _parse_markdown_table(table_block)
+                segments.append(("table", table_component))
             except ValueError:
                 for tl in table_lines:
                     segments.append(("text", tl))
@@ -138,7 +126,7 @@ def _build_card_with_tables(content: str) -> dict:
         if seg_type == "markdown":
             elements.append({"tag": "markdown", "content": seg_content})
         elif seg_type == "table":
-            elements.extend(seg_content)
+            elements.append(seg_content)
 
     return {"config": {"wide_screen_mode": True}, "elements": elements}
 
@@ -152,44 +140,40 @@ def test_parse_simple_table():
 | NM917 | ¥1,200 |
 | PS-10 | ¥3,500 |"""
 
-    result = _parse_table_as_column_sets(md)
-    # Header row
-    assert result[0]["tag"] == "column_set"
-    assert result[0]["background_style"] == "grey"
-    assert result[0]["columns"][0]["elements"][0]["content"] == "**型号**"
-    assert result[0]["columns"][1]["elements"][0]["content"] == "**价格**"
-    # Separator
-    assert result[1]["tag"] == "hr"
-    # Data rows
-    assert result[2]["tag"] == "column_set"
-    assert result[2]["columns"][0]["elements"][0]["content"] == "NM917"
-    assert result[2]["columns"][1]["elements"][0]["content"] == "¥1,200"
-    assert result[3]["tag"] == "column_set"
-    assert result[3]["columns"][0]["elements"][0]["content"] == "PS-10"
+    result = _parse_markdown_table(md)
+    assert result["tag"] == "table"
+    assert len(result["columns"]) == 2
+    assert result["columns"][0]["name"] == "col_0"
+    assert result["columns"][0]["display_name"] == "型号"
+    assert result["columns"][1]["display_name"] == "价格"
+    assert len(result["rows"]) == 2
+    assert result["rows"][0]["col_0"] == "NM917"
+    assert result["rows"][0]["col_1"] == "¥1,200"
+    assert result["rows"][1]["col_0"] == "PS-10"
 
 
 def test_parse_table_with_padding():
     """Tables with extra whitespace around pipes"""
     md = "|a|b|\n|---|---|\n| 1 | 2 |"
-    result = _parse_table_as_column_sets(md)
-    assert result[0]["columns"][0]["elements"][0]["content"] == "**a**"
-    assert result[0]["columns"][1]["elements"][0]["content"] == "**b**"
-    assert result[2]["columns"][0]["elements"][0]["content"] == "1"
+    result = _parse_markdown_table(md)
+    assert result["columns"][0]["display_name"] == "a"
+    assert result["columns"][1]["display_name"] == "b"
+    assert result["rows"][0]["col_0"] == "1"
 
 
 def test_parse_table_no_leading_pipe():
     """Some markdown tables omit leading/trailing pipes"""
     md = "a | b\n---|---\n1 | 2"
-    result = _parse_table_as_column_sets(md)
-    assert result[0]["columns"][0]["elements"][0]["content"] == "**a**"
+    result = _parse_markdown_table(md)
+    assert result["columns"][0]["display_name"] == "a"
 
 
 def test_parse_table_aligned_columns():
     """Tables with :--- alignment markers"""
     md = "| Left | Center | Right |\n|:---|:---:|---:|\n| L1 | C1 | R1 |"
-    result = _parse_table_as_column_sets(md)
-    assert len(result[0]["columns"]) == 3
-    assert result[2]["columns"][0]["elements"][0]["content"] == "L1"
+    result = _parse_markdown_table(md)
+    assert len(result["columns"]) == 3
+    assert result["rows"][0]["col_0"] == "L1"
 
 
 def test_build_card_pure_table():
@@ -197,9 +181,8 @@ def test_build_card_pure_table():
 |---|---|
 | NM917 | ¥1,200 |"""
     card = _build_card_with_tables(content)
-    # header column_set + hr + 1 data row column_set = 3 elements
-    assert len(card["elements"]) == 3, f"Expected 3, got {len(card['elements'])}"
-    assert card["elements"][0]["tag"] == "column_set"
+    assert len(card["elements"]) == 1
+    assert card["elements"][0]["tag"] == "table"
 
 
 def test_build_card_mixed_markdown_and_table():
@@ -211,12 +194,12 @@ def test_build_card_mixed_markdown_and_table():
 
 以上数据。"""
     card = _build_card_with_tables(content)
-    # md + header_cs + hr + data_cs + md = 5 elements
-    assert len(card["elements"]) == 5, f"Expected 5, got {len(card['elements'])}"
+    # md + table + md = 3 elements
+    assert len(card["elements"]) == 3, f"Expected 3, got {len(card['elements'])}"
     assert card["elements"][0]["tag"] == "markdown"
     assert "设备清单" in card["elements"][0]["content"]
-    assert card["elements"][1]["tag"] == "column_set"
-    assert card["elements"][4]["tag"] == "markdown"
+    assert card["elements"][1]["tag"] == "table"
+    assert card["elements"][2]["tag"] == "markdown"
 
 
 def test_build_card_multiple_tables():
@@ -232,11 +215,10 @@ def test_build_card_multiple_tables():
 |---|---|
 | 3 | 4 |"""
     card = _build_card_with_tables(content)
-    # md, header_cs, hr, data_cs, md, header_cs, hr, data_cs = 8 elements
-    assert len(card["elements"]) == 8, f"Expected 8, got {len(card['elements'])}"
+    # md, table, md, table = 4 elements
+    assert len(card["elements"]) == 4, f"Expected 4, got {len(card['elements'])}"
     tags = [e["tag"] for e in card["elements"]]
-    assert tags.count("column_set") == 4  # 2 headers + 2 data rows
-    assert tags.count("hr") == 2
+    assert tags.count("table") == 2
     assert tags.count("markdown") == 2
 
 
@@ -259,10 +241,10 @@ def test_build_card_table_only_multiple_rows():
 | 4 | 5 | 6 |
 | 7 | 8 | 9 |"""
     card = _build_card_with_tables(content)
-    # Header + hr + 3 data row column_sets = 5 elements
-    assert len(card["elements"]) == 5, f"Expected 5, got {len(card['elements'])}"
-    assert card["elements"][0]["tag"] == "column_set"
-    assert card["elements"][1]["tag"] == "hr"
+    # 1 table element with 3 rows inside
+    assert len(card["elements"]) == 1, f"Expected 1, got {len(card['elements'])}"
+    assert card["elements"][0]["tag"] == "table"
+    assert len(card["elements"][0]["rows"]) == 3
 
 
 def test_roundtrip_to_json():
@@ -272,7 +254,7 @@ def test_roundtrip_to_json():
 | NM917 | ¥1,200 |""")
     json_str = json.dumps(card, ensure_ascii=False)
     parsed = json.loads(json_str)
-    assert parsed["elements"][0]["tag"] == "column_set"
+    assert parsed["elements"][0]["tag"] == "table"
 
 
 if __name__ == "__main__":
